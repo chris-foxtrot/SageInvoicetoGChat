@@ -99,6 +99,35 @@ function resetAuth() {
   Logger.log('Auth cleared. Run authorize() to re-authenticate.');
 }
 
+// ─── RETRY HELPER ─────────────────────────────────────────────────────────────
+
+/**
+ * Wraps UrlFetchApp.fetch with simple retry logic.
+ * Retries up to maxAttempts times, waiting RETRY_DELAY_MS between each attempt.
+ * Returns the response on success, or throws on final failure.
+ */
+const RETRY_ATTEMPTS  = 3;
+const RETRY_DELAY_MS  = 5000; // 5 seconds between retries
+
+function fetchWithRetry(url, options) {
+  let lastError;
+  for (let attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++) {
+    try {
+      const response = UrlFetchApp.fetch(url, options);
+      const code = response.getResponseCode();
+      if (code === 200) return response;
+      lastError = new Error(`HTTP ${code}: ${response.getContentText()}`);
+    } catch (e) {
+      lastError = e;
+    }
+    if (attempt < RETRY_ATTEMPTS) {
+      Logger.log(`Attempt ${attempt} failed (${lastError.message}). Retrying in ${RETRY_DELAY_MS / 1000}s...`);
+      Utilities.sleep(RETRY_DELAY_MS);
+    }
+  }
+  throw lastError;
+}
+
 // ─── SAGE API ─────────────────────────────────────────────────────────────────
 
 /**
@@ -125,12 +154,7 @@ function fetchOutstandingInvoices() {
   while (more) {
     const url = `${SAGE_API_BASE}/sales_invoices?status=OUTSTANDING&items_per_page=200&page=${page}`;
 
-    const response = UrlFetchApp.fetch(url, { headers, muteHttpExceptions: true });
-    const code     = response.getResponseCode();
-    if (code !== 200) {
-      throw new Error(`Sage API returned ${code}: ${response.getContentText()}`);
-    }
-
+    const response = fetchWithRetry(url, { headers, muteHttpExceptions: true });
     const body = JSON.parse(response.getContentText());
     (body.$items || []).forEach(stub => { if (stub.id) ids.push(stub.id); });
 
@@ -144,15 +168,15 @@ function fetchOutstandingInvoices() {
   const invoices = [];
 
   for (const id of ids) {
-    const response = UrlFetchApp.fetch(`${SAGE_API_BASE}/sales_invoices/${id}`, {
-      headers,
-      muteHttpExceptions: true
-    });
-    if (response.getResponseCode() !== 200) {
-      Logger.log(`Warning: could not fetch invoice ${id} (${response.getResponseCode()})`);
-      continue;
+    try {
+      const response = fetchWithRetry(`${SAGE_API_BASE}/sales_invoices/${id}`, {
+        headers,
+        muteHttpExceptions: true
+      });
+      invoices.push(JSON.parse(response.getContentText()));
+    } catch (e) {
+      Logger.log(`Warning: could not fetch invoice ${id} after ${RETRY_ATTEMPTS} attempts — ${e.message}`);
     }
-    invoices.push(JSON.parse(response.getContentText()));
   }
 
   return invoices;
@@ -251,17 +275,12 @@ function buildMessage(overdueInvoices) {
 function postToChat(message) {
   const webhookUrl = getProperty('CHAT_WEBHOOK_URL');
 
-  const response = UrlFetchApp.fetch(webhookUrl, {
+  fetchWithRetry(webhookUrl, {
     method:             'post',
     contentType:        'application/json',
     payload:            JSON.stringify(message),
     muteHttpExceptions: true
   });
-
-  const code = response.getResponseCode();
-  if (code !== 200) {
-    throw new Error(`Chat webhook returned ${code}: ${response.getContentText()}`);
-  }
 }
 
 // ─── MAIN ─────────────────────────────────────────────────────────────────────
